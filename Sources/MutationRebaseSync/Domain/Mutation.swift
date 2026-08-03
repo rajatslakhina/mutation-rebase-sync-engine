@@ -70,12 +70,10 @@ public enum QuarantineReason: Sendable, Equatable, Codable {
 }
 
 /// Where a mutation sits in its lifecycle.
-///
-/// `syncing` is load-bearing: a mutation in flight must never be coalesced or
-/// rewritten, because the server may already have applied it and the client has
-/// no way to know yet.
 public enum MutationLifecycle: Sendable, Equatable, Codable {
     case queued
+    /// Currently in a push. Transient within one pass — see `Mutation.wasTransmitted`
+    /// for the property that actually persists across passes.
     case syncing
     case resolved
     case quarantined(QuarantineReason)
@@ -85,11 +83,6 @@ public enum MutationLifecycle: Sendable, Equatable, Codable {
         case .queued, .syncing: return true
         case .resolved, .quarantined: return false
         }
-    }
-
-    /// Only untransmitted work may be rewritten. See `LogCompactor`.
-    public var isSafeToRewrite: Bool {
-        self == .queued
     }
 }
 
@@ -102,6 +95,14 @@ public struct Mutation: Sendable, Equatable, Codable, Identifiable {
     /// for diagnosis and for ordering ties, not for correctness of the replay.
     public let baseCursor: SyncCursor
     public var lifecycle: MutationLifecycle
+    /// Whether this mutation has *ever* left the device.
+    ///
+    /// This is the flag the safety rules hang off, and it is deliberately
+    /// separate from `lifecycle`. A push that fails returns the entry to
+    /// `.queued` so it will be retried — but the server may already have applied
+    /// it and merely lost the acknowledgement, so it is emphatically **not**
+    /// equivalent to work that never left. Once true, always true.
+    public private(set) var wasTransmitted: Bool
     /// How many times this entry has been replayed onto a newer base.
     public var rebaseCount: Int
 
@@ -111,6 +112,7 @@ public struct Mutation: Sendable, Equatable, Codable, Identifiable {
         authoredAt: LogicalTime,
         baseCursor: SyncCursor,
         lifecycle: MutationLifecycle = .queued,
+        wasTransmitted: Bool = false,
         rebaseCount: Int = 0
     ) {
         self.id = id
@@ -118,12 +120,27 @@ public struct Mutation: Sendable, Equatable, Codable, Identifiable {
         self.authoredAt = authoredAt
         self.baseCursor = baseCursor
         self.lifecycle = lifecycle
+        self.wasTransmitted = wasTransmitted
         self.rebaseCount = rebaseCount
+    }
+
+    /// True only for work the server provably has never seen. The single
+    /// precondition for any rewrite of the log — see `LogCompactor`.
+    public var isSafeToRewrite: Bool {
+        lifecycle == .queued && !wasTransmitted
     }
 
     public func with(lifecycle newLifecycle: MutationLifecycle) -> Mutation {
         var copy = self
         copy.lifecycle = newLifecycle
+        return copy
+    }
+
+    /// Records that this mutation has left the device. Monotonic by design:
+    /// there is no way to un-transmit a request.
+    public func markingTransmitted() -> Mutation {
+        var copy = self
+        copy.wasTransmitted = true
         return copy
     }
 

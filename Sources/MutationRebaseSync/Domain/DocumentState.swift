@@ -21,6 +21,26 @@ public struct DocumentState: Sendable, Equatable, Codable {
         self.cursor = cursor
     }
 
+    /// Builds a snapshot from the outside.
+    ///
+    /// Needed because `PullResponse.fullResync` carries a `DocumentState`, so any
+    /// transport implemented outside this package must be able to construct one
+    /// without going through `Codable` or replaying synthetic intents.
+    /// Duplicate ids in `items` keep their first occurrence, so a malformed
+    /// server payload degrades rather than corrupting the order array.
+    public init(items: [Item], tombstones: Set<ItemID> = [], cursor: SyncCursor = .origin) {
+        var byID: [ItemID: Item] = [:]
+        var order: [ItemID] = []
+        for item in items where byID[item.id] == nil && !tombstones.contains(item.id) {
+            byID[item.id] = item
+            order.append(item.id)
+        }
+        self.itemsByID = byID
+        self.order = order
+        self.tombstones = tombstones
+        self.cursor = cursor
+    }
+
     // MARK: - Reads
 
     /// Items in stable insertion order. Built by lookup, never by index maths,

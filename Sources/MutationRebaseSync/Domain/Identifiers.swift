@@ -49,11 +49,16 @@ public struct ItemID: Hashable, Sendable, Codable, CustomStringConvertible {
 
 /// The idempotency key for a single mutation.
 ///
-/// `localID` is minted once when the user's intent is captured. `version` is
-/// bumped only when the mutation is *re-authored* — a genuinely different
-/// request. Together they let the server recognise a redelivery of work it has
-/// already applied, which is what turns at-least-once transport delivery into
-/// effectively-once application.
+/// `localID` is minted once when the user's intent is captured, and is what lets
+/// the server recognise a redelivery of work it has already applied — turning
+/// at-least-once transport delivery into effectively-once application.
+///
+/// `version` is **always 0 today**, and that is worth stating rather than
+/// dressing up: this engine's rebase replays a mutation's payload unchanged, so
+/// no mutation is ever re-authored. The field is part of the key so that adding
+/// payload rewriting later cannot silently reuse a key the server has already
+/// resolved — a change that would otherwise be invisible until it corrupted
+/// someone's data in production.
 public struct MutationID: Hashable, Sendable, Codable, CustomStringConvertible {
     public let localID: RawID
     public let version: Int
@@ -61,10 +66,6 @@ public struct MutationID: Hashable, Sendable, Codable, CustomStringConvertible {
     public init(localID: RawID = RawID(), version: Int = 0) {
         self.localID = localID
         self.version = version
-    }
-
-    public func nextVersion() -> MutationID {
-        MutationID(localID: localID, version: version + 1)
     }
 
     public var description: String { "\(localID)#v\(version)" }
