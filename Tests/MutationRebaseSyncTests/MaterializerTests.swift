@@ -16,8 +16,17 @@ final class MaterializerTests: XCTestCase {
     func testCreateOfExistingItemIsAlreadySatisfiedNotDuplicate() {
         var state = DocumentState()
         if case let .applied(next) = Materializer.apply(.create(id: a, title: "milk"), to: state) { state = next }
-        XCTAssertEqual(Materializer.apply(.create(id: a, title: "milk"), to: state), .alreadySatisfied)
-        XCTAssertEqual(state.count, 1, "a redelivered create must not duplicate the row")
+        let redelivered = Materializer.apply(.create(id: a, title: "milk"), to: state)
+        XCTAssertEqual(redelivered, .alreadySatisfied)
+        // Assert on the state produced *by the redelivery*, not the one before
+        // it: `.alreadySatisfied` carries no payload, so the row count has to be
+        // checked against the folded result to mean anything.
+        let folded = Materializer.materialize(
+            base: state,
+            replaying: [mutation(.create(id: a, title: "milk"))]
+        )
+        XCTAssertEqual(folded.count, 1, "a redelivered create must not duplicate the row")
+        XCTAssertEqual(folded.orderedItems.map(\.title), ["milk"])
     }
 
     func testCreateOnTombstonedItemIsImpossible() {

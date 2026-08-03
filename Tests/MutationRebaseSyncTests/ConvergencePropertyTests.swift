@@ -5,8 +5,9 @@ import XCTest
 ///
 /// Individual unit tests pin down behaviours the design intends. They cannot
 /// tell you whether an *interleaving* you did not imagine breaks convergence.
-/// This suite generates thousands of interleavings of local edits, concurrent
-/// remote edits and injected transport faults from a seeded PRNG, then asserts
+/// This suite runs 233 seeded scenarios — 232 randomised interleavings of local
+/// edits, concurrent remote edits and injected transport faults, plus one
+/// zero-operation degenerate case — and asserts
 /// the one invariant the whole design exists to provide:
 ///
 /// **once the network stops failing and sync runs to quiescence, the client's

@@ -66,12 +66,35 @@ final class RebaserTests: XCTestCase {
         }
     }
 
+    func testAlreadyTransmittedMutationIsNotQuarantinedForImpossibility() {
+        // It may have been applied server-side with only the ack lost. Only the
+        // server, via a typed rejection, may retire it on those grounds.
+        var base = state(with: [(a, "milk")])
+        base = applying(.delete(id: a), to: base)
+        let sent = mutation(.setTitle(id: a, title: "oat milk")).markingTransmitted()
+
+        let result = Rebaser.rebase(pending: [sent], onto: base)
+        XCTAssertTrue(result.report.quarantined.isEmpty)
+        XCTAssertEqual(result.survivors.map(\.id), [sent.id])
+    }
+
+    func testTransmittedMutationIsStillSubjectToTheRebaseBudget() {
+        var base = state(with: [(a, "milk")])
+        base = applying(.delete(id: a), to: base)
+        var sent = mutation(.setTitle(id: a, title: "oat milk")).markingTransmitted()
+        sent.rebaseCount = 4
+
+        let result = Rebaser.rebase(pending: [sent], onto: base, rebaseBudget: 4)
+        XCTAssertEqual(result.report.quarantined.first?.reason, .rebaseBudgetExhausted)
+        XCTAssertTrue(result.survivors.isEmpty, "nothing may block the queue indefinitely")
+    }
+
     func testInFlightMutationIsNeverQuarantinedByARebase() {
         // The push may already have been applied server-side; only the push path
         // is allowed to retire an in-flight entry.
         var base = state(with: [(a, "milk")])
         base = applying(.delete(id: a), to: base)
-        let inFlight = mutation(.setTitle(id: a, title: "oat milk")).with(lifecycle: .syncing)
+        let inFlight = mutation(.setTitle(id: a, title: "oat milk")).markingTransmitted().with(lifecycle: .syncing)
 
         let result = Rebaser.rebase(pending: [inFlight], onto: base)
         XCTAssertTrue(result.report.quarantined.isEmpty)

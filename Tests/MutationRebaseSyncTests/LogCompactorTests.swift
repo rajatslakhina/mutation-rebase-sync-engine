@@ -43,7 +43,7 @@ final class LogCompactorTests: XCTestCase {
         // This is the soundness rule. A `.syncing` create may already have been
         // applied server-side, so annihilating it locally would leave the server
         // holding a row the client thinks never existed.
-        let create = mutation(.create(id: a, title: "typo")).with(lifecycle: .syncing)
+        let create = mutation(.create(id: a, title: "typo")).markingTransmitted().with(lifecycle: .syncing)
         let delete = mutation(.delete(id: a))
         let result = LogCompactor.coalesce([create, delete])
         XCTAssertEqual(result.kept.map(\.id), [create.id, delete.id])
@@ -51,10 +51,41 @@ final class LogCompactorTests: XCTestCase {
     }
 
     func testInFlightEditIsNotCollapsedByALaterQueuedEdit() {
-        let inFlight = mutation(.setTitle(id: a, title: "v1")).with(lifecycle: .syncing)
+        let inFlight = mutation(.setTitle(id: a, title: "v1")).markingTransmitted().with(lifecycle: .syncing)
         let queued = mutation(.setTitle(id: a, title: "v2"))
         let result = LogCompactor.coalesce([inFlight, queued])
         XCTAssertEqual(result.kept.map(\.id), [inFlight.id, queued.id])
+    }
+
+    /// The regression test for the subtlest bug in this design.
+    ///
+    /// A push that fails puts its entries back in `.queued` so they get retried.
+    /// If coalescing keyed off `lifecycle == .queued` alone, a create whose
+    /// acknowledgement was merely lost would look identical to one that never
+    /// left the device — and a subsequent delete would annihilate the pair. The
+    /// server would still hold the row, the next pull would resurrect it, and
+    /// the user's delete would be gone with no error anywhere.
+    func testRequeuedAfterFailedPushIsStillNotSafeToRewrite() {
+        let create = mutation(.create(id: a, title: "typo"))
+            .markingTransmitted()
+            .with(lifecycle: .queued)
+        XCTAssertFalse(create.isSafeToRewrite, "queued is not the same as never-sent")
+        let delete = mutation(.delete(id: a))
+        let result = LogCompactor.coalesce([create, delete])
+        XCTAssertEqual(
+            result.kept.map(\.id), [create.id, delete.id],
+            "a create the server may already hold must never be annihilated by a later delete"
+        )
+        XCTAssertFalse(result.didCompact)
+    }
+
+    func testTransmittedFlagIsMonotonic() {
+        let m = mutation(.setDone(id: a, isDone: true))
+        XCTAssertFalse(m.wasTransmitted)
+        let sent = m.markingTransmitted()
+        XCTAssertTrue(sent.wasTransmitted)
+        XCTAssertTrue(sent.with(lifecycle: .queued).wasTransmitted, "there is no way to un-send a request")
+        XCTAssertTrue(sent.rebased().wasTransmitted)
     }
 
     func testResolvedAndQuarantinedEntriesAreNeverDropped() {

@@ -55,6 +55,26 @@ final class LogStoreTests: XCTestCase {
         XCTAssertTrue(all.isEmpty)
     }
 
+    func testUpdateAppliesTheTransformAndReportsWhatItRemoved() async {
+        let store = InMemoryMutationLogStore()
+        let keep = make()
+        let drop = make()
+        await store.replaceAll(with: [keep, drop])
+
+        let result = await store.update { entries in entries.filter { $0.id == keep.id } }
+        XCTAssertEqual(result.before.map(\.id), [keep.id, drop.id])
+        XCTAssertEqual(result.after.map(\.id), [keep.id])
+        XCTAssertEqual(result.removed, [drop.id])
+    }
+
+    func testUpdateOnAnEmptyLogIsSafeAndReportsNoRemovals() async {
+        let store = InMemoryMutationLogStore()
+        let result = await store.update { $0 }
+        XCTAssertTrue(result.before.isEmpty)
+        XCTAssertTrue(result.after.isEmpty)
+        XCTAssertTrue(result.removed.isEmpty)
+    }
+
     private func make() -> Mutation {
         Mutation(kind: .create(id: ItemID(), title: "x"), authoredAt: .zero, baseCursor: .origin)
     }
