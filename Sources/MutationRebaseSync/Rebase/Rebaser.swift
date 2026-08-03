@@ -78,13 +78,20 @@ public enum Rebaser {
         var quarantined: [QuarantineRecord] = []
 
         for mutation in pending {
-            // Work already in flight is replayed to keep the projection honest,
-            // but is never quarantined here: the server may have accepted it and
-            // the ack simply has not come back yet. Only the push path may
-            // retire an in-flight entry.
-            let isInFlight = mutation.lifecycle == .syncing
+            // Work that has ever been transmitted is replayed to keep the
+            // projection honest, but is never quarantined for *impossibility*:
+            // the server may have accepted it and the acknowledgement simply has
+            // not come back. Re-pushing is safe (idempotency keys), and only a
+            // typed server rejection may retire it on those grounds.
+            //
+            // The rebase budget below still applies to everything, transmitted
+            // or not: an entry that survives that many replays without resolving
+            // is holding up the queue behind it, and convergence does not depend
+            // on it — whatever the server actually did is what the next pull
+            // brings back.
+            let mayExistServerSide = mutation.wasTransmitted
 
-            if !isInFlight, mutation.rebaseCount >= budget {
+            if mutation.rebaseCount >= budget {
                 quarantined.append(QuarantineRecord(id: mutation.id, reason: .rebaseBudgetExhausted))
                 continue
             }
@@ -99,14 +106,16 @@ public enum Rebaser {
                 // The server already reflects this intent. Keeping it queued
                 // would push a redundant write; dropping it is safe precisely
                 // because the observable outcome is identical.
+                // Canonical state already reflects this intent, so the
+                // observable outcome of keeping it is nil — including for an
+                // in-flight entry, where the server demonstrably has the effect.
+                // Retiring it uniformly avoids an entry that survives forever
+                // with a frozen rebase count.
                 satisfied.append(mutation.id)
-                if isInFlight {
-                    survivors.append(mutation)
-                }
 
             case let .impossible(reason):
-                if isInFlight {
-                    survivors.append(mutation)
+                if mayExistServerSide {
+                    survivors.append(mutation.rebased())
                 } else {
                     quarantined.append(QuarantineRecord(id: mutation.id, reason: reason))
                 }
