@@ -5,8 +5,9 @@ import MutationRebaseSync
 /// The demo surface: two views of the same data — what this device believes
 /// (confirmed state plus replayed local intent) and what the server actually
 /// holds — side by side, with the mutation log that reconciles them.
+@MainActor
 public struct SyncDemoView: View {
-    @StateObject private var model = SyncDemoModel()
+    @State private var model = SyncDemoModel()
 
     public init() {}
 
@@ -51,6 +52,9 @@ public struct SyncDemoView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .onChange(of: model.network) { _, _ in
+                Task { await model.applyNetworkQuality() }
+            }
 
             HStack(spacing: 8) {
                 Button { Task { await model.addRow() } } label: {
@@ -144,12 +148,22 @@ private struct MutationLogSection: View {
             } else {
                 ForEach(entries.prefix(12), id: \.id) { entry in
                     HStack(spacing: 8) {
-                        Text(badge(for: entry.lifecycle))
+                        Text(badge(for: entry))
                             .font(.system(size: 9, weight: .bold))
                             .padding(.horizontal, 5).padding(.vertical, 2)
                             .background(color(for: entry.lifecycle).opacity(0.18), in: Capsule())
                             .foregroundStyle(color(for: entry.lifecycle))
-                        Text(entry.kind.label).font(.system(.caption2, design: .monospaced)).lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(entry.kind.label)
+                                .font(.system(.caption2, design: .monospaced))
+                                .lineLimit(1)
+                            if case let .quarantined(reason) = entry.lifecycle {
+                                Text(reason.label)
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.red)
+                                    .lineLimit(1)
+                            }
+                        }
                         Spacer(minLength: 0)
                         Text(entry.rebaseCount > 0 ? "↻\(entry.rebaseCount)" : "")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -162,9 +176,11 @@ private struct MutationLogSection: View {
         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func badge(for lifecycle: MutationLifecycle) -> String {
-        switch lifecycle {
-        case .queued: return "QUEUED"
+    private func badge(for entry: Mutation) -> String {
+        switch entry.lifecycle {
+        // "SENT, UNCONFIRMED" is the state that matters and the one most
+        // designs never model: retried, but the server may already hold it.
+        case .queued: return entry.wasTransmitted ? "SENT, UNCONFIRMED" : "QUEUED"
         case .syncing: return "IN FLIGHT"
         case .resolved: return "RESOLVED"
         case .quarantined: return "QUARANTINED"
@@ -182,7 +198,7 @@ private struct MutationLogSection: View {
 }
 
 private struct ActivitySection: View {
-    let lines: [String]
+    let lines: [ActivityEntry]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -190,8 +206,8 @@ private struct ActivitySection: View {
             if lines.isEmpty {
                 Text("nothing yet").font(.caption).foregroundStyle(.tertiary)
             } else {
-                ForEach(Array(lines.prefix(10).enumerated()), id: \.offset) { _, line in
-                    Text(line)
+                ForEach(lines.prefix(10)) { line in
+                    Text(line.message)
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)

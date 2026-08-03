@@ -1,6 +1,21 @@
 #if canImport(SwiftUI)
+import Observation
 import SwiftUI
 import MutationRebaseSync
+
+/// One line of the activity feed, with a stable identity.
+///
+/// The feed prepends, so positional identity would reshuffle every row's ID on
+/// every new entry and defeat SwiftUI's diffing entirely.
+public struct ActivityEntry: Identifiable, Sendable, Equatable {
+    public let id: UInt64
+    public let message: String
+
+    public init(id: UInt64, message: String) {
+        self.id = id
+        self.message = message
+    }
+}
 
 /// Bridges the actor-isolated engine to SwiftUI.
 ///
@@ -8,8 +23,13 @@ import MutationRebaseSync
 /// engine itself stays behind its actor boundary. The view never touches the
 /// log or the reconciler directly, which is what keeps the "UI renders
 /// base + replayed pending, nothing else" rule enforceable.
+/// The deployment target is iOS 17, so this uses `@Observable` rather than
+/// `ObservableObject`: invalidation is scoped to the properties a view actually
+/// reads, instead of firing one `objectWillChange` for the whole view tree on
+/// every refresh.
 @MainActor
-public final class SyncDemoModel: ObservableObject {
+@Observable
+public final class SyncDemoModel {
 
     public enum NetworkQuality: String, CaseIterable, Sendable {
         case online = "Online"
@@ -25,19 +45,24 @@ public final class SyncDemoModel: ObservableObject {
         }
     }
 
-    @Published public private(set) var projected: [Item] = []
-    @Published public private(set) var canonical: [Item] = []
-    @Published public private(set) var logEntries: [Mutation] = []
-    @Published public private(set) var activity: [String] = []
-    @Published public private(set) var cursorLabel: String = "@0"
-    @Published public private(set) var isSyncing = false
-    @Published public var network: NetworkQuality = .online {
-        didSet { Task { await applyNetworkQuality() } }
-    }
+    public private(set) var projected: [Item] = []
+    public private(set) var canonical: [Item] = []
+    public private(set) var logEntries: [Mutation] = []
+    public private(set) var activity: [ActivityEntry] = []
+    public private(set) var cursorLabel: String = "@0"
+    public private(set) var isSyncing = false
+    /// Plain stored property, deliberately with no `didSet`.
+    ///
+    /// `@Observable` rewrites every stored, mutable property into accessors,
+    /// which cannot coexist with a property observer — the observer would be
+    /// dropped and the side effect would silently never run. The view drives it
+    /// explicitly via `.onChange` instead.
+    public var network: NetworkQuality = .online
 
     private let server: SimulatedServer
     private let engine: SyncReconciler
     private var nextRowNumber = 1
+    private var nextActivityID: UInt64 = 0
 
     public init() {
         let server = SimulatedServer(seed: 20_260_803, faults: .reliable)
@@ -98,10 +123,14 @@ public final class SyncDemoModel: ObservableObject {
         isSyncing = true
         let report = await engine.sync()
         note("sync — " + report.summary)
-        if let rebase = report.rebase, !rebase.quarantined.isEmpty {
-            for record in rebase.quarantined {
-                note("quarantined \(record.id): \(record.reason.label)")
-            }
+        // Both quarantine paths are reported. The server-rejection path is the
+        // dominant one for "someone else deleted this row", so omitting it would
+        // hide the demo's most interesting outcome.
+        for rejection in report.rejected {
+            note("quarantined \(rejection.id): \(rejection.reason.label)")
+        }
+        for record in report.rebase?.quarantined ?? [] {
+            note("quarantined \(record.id): \(record.reason.label)")
         }
         await refresh()
         isSyncing = false
@@ -110,7 +139,7 @@ public final class SyncDemoModel: ObservableObject {
     public func refresh() async {
         projected = await engine.projectedState().orderedItems
         canonical = await server.canonicalState.orderedItems
-        logEntries = await engine.auditTrail().reversed()
+        logEntries = Array(await engine.auditTrail().reversed())
         cursorLabel = await engine.confirmedState().cursor.description
     }
 
@@ -126,13 +155,14 @@ public final class SyncDemoModel: ObservableObject {
         await refresh()
     }
 
-    private func applyNetworkQuality() async {
+    public func applyNetworkQuality() async {
         await server.setFaults(network.profile)
         note("network → \(network.rawValue)")
     }
 
     private func note(_ message: String) {
-        activity.insert(message, at: 0)
+        nextActivityID += 1
+        activity.insert(ActivityEntry(id: nextActivityID, message: message), at: 0)
         if activity.count > 40 { activity.removeLast(activity.count - 40) }
     }
 }
