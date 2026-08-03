@@ -1,10 +1,12 @@
 # MutationRebaseSync
 
+[![CI](https://github.com/rajatslakhina/mutation-rebase-sync-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/rajatslakhina/mutation-rebase-sync-engine/actions/workflows/ci.yml)
+
 **Git rebase, for application state.**
 
 An offline-first sync engine built the way the canonical local-first apps actually build one: a durable log of user *intent*, idempotency keys that survive an unreliable network, and a rebase loop that replays unconfirmed local mutations on top of whatever the server has learned since — instead of overwriting it.
 
-The uncomfortable premise: **Linear, Figma and Notion do not use CRDTs for most of their data.** They ship server-arbitrated ordering with hand-built merge semantics. CRDTs are the answer to a question most product data never asks, and reaching for one first is usually a way to avoid designing the conflict policy you actually needed. This package is the design you get when you don't reach for one.
+The uncomfortable premise: **most local-first products you would name as CRDT poster children are not CRDT-shaped where it counts.** Linear and Notion ship server-arbitrated ordering with hand-built merge semantics. (Figma is the honest counter-example and worth stating precisely: its multiplayer engine is CRDT-*inspired*, using per-property last-write-wins registers — a CRDT primitive — rather than a general CRDT document, and it still leans on a central server for ordering.) The pattern underneath all three is the same: *someone arbitrates, and the client replays its intent on top.* ([Linear's sync engine](https://linear.app/blog/scaling-the-linear-sync-engine), [Figma's multiplayer writeup](https://www.figma.com/blog/how-figmas-multiplayer-technology-works/), [Notion's data model](https://www.notion.com/blog/data-model-behind-notion)) CRDTs answer a question most product data never asks, and reaching for one first is often a way to avoid designing the conflict policy you actually needed. This package is the design you get when you don't reach for one.
 
 ## Why this matters
 
@@ -16,7 +18,7 @@ Almost every "offline-first iOS" sample stops at *queue the request, retry on fa
 
 3. **Some writes can never land, and they must not block the queue.** An edit to a remotely-deleted row will fail forever. Retrying it is a livelock; dropping it silently loses user data. It gets **quarantined** with a typed reason, kept inspectable, and everything queued behind it proceeds.
 
-Apple's own stack made the case for owning this layer: SwiftData→CloudKit sync regressed in iOS 26 with opaque `BAD_REQUEST` failures and no application-side change. A sync layer you cannot reason about is a sync layer you cannot debug at 2am.
+Apple's own stack made the case for owning this layer: teams reported SwiftData→CloudKit sync regressing with opaque `BAD_REQUEST` failures and no application-side change ([Apple Developer Forums](https://developer.apple.com/forums/tags/swiftdata)). A sync layer you cannot reason about is a sync layer you cannot debug at 2am.
 
 ## The design
 
@@ -51,20 +53,27 @@ Apple's own stack made the case for owning this layer: SwiftData→CloudKit sync
 | Idempotency key = `localID + version` | Turns at-least-once delivery into effectively-once application |
 | Cursor expiry → `fullResync` | Every cursor protocol needs this escape hatch; the ones that omit it strand long-offline clients permanently |
 | Backpressure by coalescing at the log, before the transport | Twenty offline toggles are one write; shrinking the queue is cheaper than shrinking the network |
+| An idempotency table stores the **outcome**, not just the key | A table that remembers only "I have seen this" turns a rejection into an acceptance the moment an ack is lost: the retry matches, is answered "duplicate", and the client records a write the server refused |
 | Typed quarantine reasons across the wire | "The row was deleted before your write landed" is a state the client can explain to a user; it should not degrade into a server string |
 | Bounded pending log that throws when full | An app offline long enough to fill its WAL must tell the user, not grow without bound or silently discard |
 
 **Micro (architecture) decisions**
 
 - `Materializer` is **pure, total and synchronous** — no clock, no I/O, no actor hops. Every state transition in the package, on both the client *and* the simulated server, goes through it. That's what makes randomised convergence testing possible at all.
-- `SyncReconciler` is an `actor`, and its serial execution is load-bearing: read-pending → push → rewrite-log is atomic against concurrent `enqueue` calls. Without it, a mutation authored mid-pass could be marked resolved before it was ever sent.
+- `SyncReconciler` is an `actor`, and it is worth being precise about what that does and does not buy — this is the detail an interviewer will probe. Actor isolation makes each individual log read-modify-write run to completion without another task observing a torn state. It does **not** serialise a whole sync pass, because **actors are reentrant across `await`** and a pass suspends three times (log read, push, pull). Two overlapping passes would push the same batch and let one pass's failure handler overwrite a lifecycle the other just learned from the server. An explicit `isSyncing` guard is what prevents that; the actor is not.
 - The UI renders `confirmed + replay(pending)`, **derived on every read, never stored**. A stored optimistic copy is a second source of truth, and it will drift.
 - `MutationLogStore` and `SyncTransport` are protocols. The engine is tested against an in-memory log and an in-process server that has *real* idempotency bookkeeping, a *real* append-only change log and a *real* history horizon — not canned responses.
 - **The core has zero Foundation dependency.** Identity is 128 random bits, and authoring order is a logical counter, not a wall-clock timestamp — because device clocks disagree, jump across timezones and are trivially spoofed, and ordering a distributed protocol by them is the most common way an offline-first design goes wrong. A useful side effect: the core compiles and runs anywhere Swift does, including headless Linux CI.
 
 ### The soundness rule that is easy to get wrong
 
-Coalescing may only rewrite mutations in `.queued`. A `.syncing` entry may **already** have been applied server-side; annihilating it locally would leave the server holding a row the client believes never existed. `MutationLifecycle.isSafeToRewrite` encodes this, and `LogCompactorTests` pins it down.
+Coalescing may only rewrite a mutation that has **never been transmitted** — `Mutation.isSafeToRewrite`, which is `lifecycle == .queued && !wasTransmitted`.
+
+Keying it off `.queued` alone is the trap, and it is a *silent data-loss* bug rather than a crash. A push whose acknowledgement was lost puts its entries back in `.queued` so they get retried — but the server already applied them. If a later `delete` then annihilated the requeued `create` (both look "queued"), the client would believe the row never existed while the server still holds it; the next pull resurrects the row and the user's delete is gone, with no error anywhere.
+
+`wasTransmitted` is set *before* the request leaves, is monotonic, and is deliberately separate from `lifecycle` for exactly this reason. `LogCompactorTests.testRequeuedAfterFailedPushIsStillNotSafeToRewrite` and `SyncReconcilerTests.testDeleteAfterALostAckIsNotSilentlyAnnihilated` pin it down end to end.
+
+The UI surfaces this state honestly too: such an entry shows as **SENT, UNCONFIRMED** rather than being folded back in with never-sent work.
 
 ## Trade-offs and rejected alternatives
 
@@ -73,6 +82,7 @@ Coalescing may only rewrite mutations in `.queued`. A `.syncing` entry may **alr
 - **Same-field concurrent edits still resolve as "local intent wins on replay."** This is a real limitation, stated rather than hidden: two devices renaming the same row concurrently means one rename is lost. Operation-level transformation would preserve both; it is a substantially larger design and is not what this package claims to be.
 - **Pull returns deltas with a full-resync fallback, not always-snapshots.** Snapshots are simpler and would have made the demo shorter, but they scale with the size of the dataset instead of with what changed, which is the wrong asymptote for the exact case this design targets — a client that has been offline for a while.
 - **The rebase budget is a blunt instrument.** A mutation that survives 8 replays without landing is quarantined. Something more precise could distinguish "unlucky" from "doomed"; the ceiling exists because an unbounded retry of a poison mutation blocks every write queued behind it, and that failure mode is worse than an occasional false positive.
+- **Tombstones are unbounded here, and that is a real hole rather than an oversight.** `DocumentState.tombstones` only grows. It has to exist — without it a pending `create` replayed after a remote `delete` resurrects the row — but a production deployment needs a garbage-collection horizon, most naturally tied to the server's own history horizon (once no client can be behind cursor N, tombstones below N are unreachable and can be dropped). It is worth naming plainly because this README rejects CRDTs partly for monotonically-growing metadata, and unbounded tombstones are the dual of that same problem.
 - **Ordering is per-log, not per-entity.** A single global order is simpler and is what makes the replay deterministic, at the cost of serialising unrelated entities behind each other. A per-entity partition would raise throughput and materially complicate the rebase.
 
 ## What's in the package
@@ -85,29 +95,78 @@ Coalescing may only rewrite mutations in `.queued`. A `.syncing` entry may **alr
 | `Rebaser` | Replays unconfirmed intents onto new canonical state; quarantines what can't survive |
 | `LogCompactor` | Backpressure by coalescing — and the rule about what may never be rewritten |
 | `MutationLogStore` / `InMemoryMutationLogStore` | Durable WAL behind a protocol, with a pending ceiling |
-| `SyncTransport` / `SimulatedServer` | Network seam + an in-process server with real idempotency, change log and history horizon |
+| `Mutation.wasTransmitted` | The flag every rewrite-safety rule hangs off — see below |
+| `SyncTransport` / `SimulatedServer` | Network seam + an in-process server with an outcome-recording idempotency table, an append-only change log and a history horizon |
 | `SyncReconciler` | The actor that orders the pass and owns every lifecycle transition |
 | `DeterministicRandom` | Seeded SplitMix64, so an injected-fault scenario is replayable |
 
 ## Testing
 
-`Tests/MutationRebaseSyncTests` is **49 test methods / ~800 assertions**, and deliberately not happy-path shaped:
+`Tests/MutationRebaseSyncTests` is **60 test methods and 139 assertion sites**, which expand to roughly **835 assertion executions** at runtime (the convergence suite loops its three assertions over 233 seeded scenarios). Deliberately not happy-path shaped:
 
-- **Convergence as a property, not an example.** `ConvergencePropertyTests` generates 232 randomised interleavings of local edits, concurrent remote edits and injected faults from seeded PRNGs, then asserts the one invariant the design exists to provide: *once the network stops failing and sync runs to quiescence, client state equals server state.* A failing seed is a complete, replayable bug report.
+- **Convergence as a property, not an example.** `ConvergencePropertyTests` runs 233 seeded scenarios — 232 randomised interleavings of local edits, concurrent remote edits and injected faults, plus one zero-operation degenerate case, then asserts the one invariant the design exists to provide: *once the network stops failing and sync runs to quiescence, client state equals server state.* A failing seed is a complete, replayable bug report.
 - **Crash-class edge cases:** empty collections, negative and `Int.min`/`Int.max` indices, zero and negative capacities and budgets, empty-log compaction, zero-operation scenarios.
-- **Failure modes specific to this design:** lost-ack-after-apply (asserting exactly one row exists server-side after the retry), push failure returning work to the queue rather than stranding it in flight, cursor expiry forcing a full resync, retry-exhaustion quarantine, in-flight entries surviving both coalescing and rebase.
+- **Failure modes specific to this design:** lost-ack-after-apply (asserting exactly one row exists server-side after the retry), push failure returning work to the queue *while keeping it marked transmitted*, delete-after-lost-ack not being coalesced away, overlapping sync passes being refused rather than interleaved, cursor expiry forcing a full resync, retry-exhaustion quarantine, transmitted entries surviving coalescing and impossibility-rebase but still being subject to the rebase budget.
+- **A note on what the convergence property does not cover.** It asserts that client and server agree. It is structurally blind to a class of bug where they agree on the *wrong* state — the lost-ack/coalesce data loss above ends with both sides holding the resurrected row, so convergence is satisfied. That is why the intent-preservation cases are written as explicit end-to-end tests rather than left to the property. A property test is only as good as the property.
 
 ### Verification status, stated exactly
 
 - `swift build` — **passes**, Swift 6 language mode with strict concurrency enabled package-wide.
-- **All 49 test methods / 800 assertions execute and pass.** With one caveat worth stating plainly: this run's Linux sandbox had a partially-extractable toolchain whose Foundation was missing its ICU module, so `swift-corelibs-xctest` could not link and `swift test` could not run. The **same test source files** were therefore compiled and executed against a minimal XCTest shim (identical assertion semantics), with `@testable import` swapped for a plain `import`. That is real execution of the real assertions — but it is not the literal `swift test` invocation, and the distinction is disclosed rather than glossed.
-- Running the suite is what surfaced a genuine design defect: server rejections were stringly-typed, so a server-side "target deleted" arrived as an opaque message instead of the typed reason the client's own rebaser produces. `RejectedMutation.reason` is now a `QuarantineReason`.
-- `MutationRebaseSyncUI` is `#if canImport(SwiftUI)`-guarded and therefore **not** compiled by the Linux build. It is compiled for real by the demo app — see below.
+- **All 60 test methods / 139 assertion sites (835 assertion executions at runtime) execute and pass.** With one caveat worth stating plainly: this run's Linux sandbox had a partially-extractable toolchain whose Foundation was missing its ICU module, so `swift-corelibs-xctest` could not link and `swift test` could not run. The **same test source files** were therefore compiled and executed against a minimal XCTest shim (identical assertion semantics), with `@testable import` swapped for a plain `import`. That is real execution of the real assertions — but it is not the literal `swift test` invocation, and the distinction is disclosed rather than glossed.
+- Running the suite, and then an independent review pass, is what surfaced three genuine defects rather than cosmetic ones: (1) server rejections were stringly-typed, so a server-side "target deleted" arrived as an opaque message instead of the typed reason the client's own rebaser produces — `RejectedMutation.reason` is now a `QuarantineReason`; (2) coalescing keyed off `lifecycle == .queued`, which made the lost-ack data loss described above reachable from the demo UI — hence `wasTransmitted`; (3) the reconciler had no reentrancy guard, so two overlapping `sync()` calls could double-push a batch and one could overwrite the other's server-derived lifecycle — hence `isSyncing`. All three are covered by regression tests.
+- `MutationRebaseSyncUI` is `#if canImport(SwiftUI)`-guarded, so the Linux build compiles it to an empty module — that is **not** a type-check of the SwiftUI code. What it did get: a `swiftc -parse` syntax pass, and a deliberate fix to the one defect class that has bitten this portfolio before (a `@MainActor` view model constructed from a non-isolated property initialiser — `SyncDemoView` is explicitly `@MainActor` for exactly this reason). A real type-check needs Xcode, and this run could not get it: **computer-use approval is not grantable during an unattended scheduled run on this platform**, so the demo app was never opened, built in Xcode, or launched on Simulator. That is the honest ceiling on this run, and the demo repo says the same thing.
+
+## Using it
+
+Add the package:
+
+```swift
+.package(url: "https://github.com/rajatslakhina/mutation-rebase-sync-engine.git", branch: "main")
+```
+
+Wire a reconciler to your own transport and drive it:
+
+```swift
+import MutationRebaseSync
+
+// Your transport talks to your backend; `SimulatedServer` is the in-package
+// stand-in used by the tests and the demo.
+let engine = SyncReconciler(
+    log: InMemoryMutationLogStore(capacity: 500),
+    transport: myTransport,
+    configuration: SyncConfiguration(pushBatchSize: 25, rebaseBudget: 8)
+)
+
+// Capture intent. Returns immediately; nothing blocks on the network.
+let item = ItemID()
+try await engine.enqueue(.create(id: item, title: "Buy milk"))
+try await engine.enqueue(.setDone(id: item, isDone: true))
+
+// Render this, not the confirmed state: it is confirmed + replayed pending.
+let visible = await engine.projectedState().orderedItems
+
+// Run a pass whenever you like — on a timer, on connectivity, on foreground.
+let report = await engine.sync()
+print(report.summary)   // e.g. "pushed 2 · accepted 2 · pulled 1 · replayed 1 @7"
+```
+
+To implement `SyncTransport` against a real backend you need two calls: `push([Mutation])`, which must be idempotent on `Mutation.id`, and `pull(since:)`, which returns either a delta or a full resync when the cursor has aged out.
+
+### Building and testing locally
+
+```bash
+swift build
+swift test
+```
+
+The core is Foundation-free, so both are expected to work on Linux as well as macOS, and CI runs them there — but see *Verification status* below for exactly what this run could and could not confirm locally.
 
 ## Demo app
 
-Demo app: (added after the companion repo is pushed — see below)
+**[`mutation-rebase-sync-engine-demo-app`](https://github.com/rajatslakhina/mutation-rebase-sync-engine-demo-app)** — a separate `Demo.xcodeproj` that consumes this package through a **remote** `XCRemoteSwiftPackageReference` (branch `main`), exactly the way any external consumer would, rather than by a path on disk. Two views of the same checklist — this device and the server — side by side, with the mutation log that reconciles them. Go offline, edit, let the other device change the same rows, come back online, and watch the rebase happen.
+
+That repo's README states its own verification status, including the fact that a live Simulator run could not be performed in this run.
 
 ## Requirements
 
-iOS 17+ / macOS 14+, Swift 6.0+.
+iOS 17+ / macOS 14+, Swift 6.0+. MIT licensed.
