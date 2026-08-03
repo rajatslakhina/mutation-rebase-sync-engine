@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Build and test on Linux
+    runs-on: ubuntu-latest
+    container: swift:6.0
+    steps:
+      - uses: actions/checkout@v4
+      # The core is Foundation-free and the SwiftUI layer is
+      # `#if canImport(SwiftUI)`-guarded, so the whole package builds here —
+      # but note that means this job does NOT type-check the SwiftUI code.
+      - name: Build
+        run: swift build -v
+      - name: Test
+        run: swift test -v
+
+  macos:
+    name: Type-check the SwiftUI layer on macOS
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      # This is the job that actually compiles `MutationRebaseSyncUI`: on macOS
+      # `canImport(SwiftUI)` is true, so the guarded code is real code here.
+      - name: Build
+        run: swift build -v
+      - name: Test
+        run: swift test -v
