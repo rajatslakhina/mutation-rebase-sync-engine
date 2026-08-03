@@ -7,6 +7,24 @@ public enum SyncError: Error, Sendable, Equatable {
     case transportFailed(String)
 }
 
+/// The before/after pair from one atomic log update, so a caller can report
+/// exactly what changed without re-reading (and racing) the log.
+public struct LogUpdate: Sendable, Equatable {
+    public let before: [Mutation]
+    public let after: [Mutation]
+
+    public init(before: [Mutation], after: [Mutation]) {
+        self.before = before
+        self.after = after
+    }
+
+    /// Entries present before the update and absent after it.
+    public var removed: [MutationID] {
+        let survivors = Set(after.map(\.id))
+        return before.compactMap { survivors.contains($0.id) ? nil : $0.id }
+    }
+}
+
 /// Durable, ordered storage for the mutation log.
 ///
 /// A protocol rather than a concrete type so the engine is testable against an
@@ -19,8 +37,20 @@ public protocol MutationLogStore: Sendable {
     func all() async -> [Mutation]
     /// Entries still awaiting confirmation, in authoring order.
     func pending() async -> [Mutation]
-    /// Replaces the whole log with `entries`, preserving order. Used after a
-    /// rebase or coalescing pass rewrites the pending region.
+    /// Applies `transform` to the whole log **atomically**.
+    ///
+    /// This exists instead of a `read` + `replaceAll` pair, and the difference
+    /// is not stylistic. `let x = await store.all()` followed by
+    /// `await store.replaceAll(with: f(x))` suspends in the middle: an actor is
+    /// reentrant across `await`, so a concurrent `enqueue` can append between
+    /// the two calls and then be silently overwritten by the stale snapshot —
+    /// a user edit that vanishes with no error anywhere. Doing the transform
+    /// inside the store's own isolation domain closes that window.
+    @discardableResult
+    func update(_ transform: @Sendable ([Mutation]) -> [Mutation]) async -> LogUpdate
+
+    /// Replaces the whole log wholesale. Intended for tests and for restoring a
+    /// persisted log at launch; the engine always goes through `update`.
     func replaceAll(with entries: [Mutation]) async
     /// Drops resolved entries at or below `cursor`; quarantined entries are kept
     /// so they stay inspectable. Returns how many were removed.
@@ -52,6 +82,13 @@ public actor InMemoryMutationLogStore: MutationLogStore {
     public func all() async -> [Mutation] { entries }
 
     public func pending() async -> [Mutation] { entries.filter { $0.lifecycle.isPending } }
+
+    @discardableResult
+    public func update(_ transform: @Sendable ([Mutation]) -> [Mutation]) async -> LogUpdate {
+        let before = entries
+        entries = transform(entries)
+        return LogUpdate(before: before, after: entries)
+    }
 
     public func replaceAll(with newEntries: [Mutation]) async { entries = newEntries }
 

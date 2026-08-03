@@ -12,11 +12,16 @@ public struct CoalesceResult: Sendable, Equatable {
 /// not twenty. Coalescing is the cheapest possible form of backpressure — it
 /// shrinks the queue before it ever reaches the transport.
 ///
-/// **The soundness rule, and it is not negotiable:** only entries in `.queued`
-/// may be rewritten or dropped. A `.syncing` entry may already have been applied
-/// server-side; removing it locally would make the client believe work happened
-/// that it can no longer prove, and removing a `create` whose ack is in flight
-/// would orphan every later mutation targeting that item.
+/// **The soundness rule, and it is not negotiable:** only a mutation that has
+/// *never been transmitted* may be rewritten or dropped (`Mutation.isSafeToRewrite`).
+///
+/// It is tempting to key this off `lifecycle == .queued`, and that is wrong. A
+/// push whose acknowledgement was lost leaves its entries back in `.queued` for
+/// retry even though the server already applied them. Annihilating such a
+/// `create` against a later `delete` would make the client believe an item never
+/// existed while the server still holds it — the next pull resurrects the row
+/// and the user's delete is silently gone. `wasTransmitted` exists precisely to
+/// close that hole.
 public enum LogCompactor {
 
     public static func coalesce(_ log: [Mutation]) -> CoalesceResult {
@@ -31,15 +36,15 @@ public enum LogCompactor {
         // server, so from the server's point of view it never happened.
         for (index, mutation) in log.enumerated() {
             guard case let .delete(deletedID) = mutation.kind,
-                  mutation.lifecycle.isSafeToRewrite else { continue }
+                  mutation.isSafeToRewrite else { continue }
 
             var sawUntransmittedCreate = false
             // Bounded by `index`, so this slice is always in range.
             for earlier in log[log.startIndex..<index] where earlier.kind.targetID == deletedID {
-                guard earlier.lifecycle.isSafeToRewrite else {
-                    // Something for this item is already in flight — the server
-                    // may know about the item, so the delete must genuinely be
-                    // sent and nothing may be annihilated.
+                guard earlier.isSafeToRewrite else {
+                    // Something for this item has already been sent — the
+                    // server may know about it, so the delete must genuinely be
+                    // transmitted and nothing here may be annihilated.
                     sawUntransmittedCreate = false
                     break
                 }
@@ -56,11 +61,11 @@ public enum LogCompactor {
         // Pass 2 — a queued write superseded by a later queued write of the same
         // shape on the same item is unobservable and can be dropped.
         for (index, mutation) in log.enumerated() {
-            guard mutation.lifecycle.isSafeToRewrite, !dropped.contains(mutation.id) else { continue }
+            guard mutation.isSafeToRewrite, !dropped.contains(mutation.id) else { continue }
             let laterStart = log.index(after: index)
             guard laterStart < log.endIndex else { continue }
             for later in log[laterStart..<log.endIndex] {
-                guard later.lifecycle.isSafeToRewrite, !dropped.contains(later.id) else { continue }
+                guard later.isSafeToRewrite, !dropped.contains(later.id) else { continue }
                 if later.kind.supersedes(mutation.kind) {
                     dropped.insert(mutation.id)
                     break
