@@ -35,22 +35,28 @@ public struct RejectedMutation: Sendable, Equatable, Codable {
 /// a redelivered mutation is answered with "I already have that key", which the
 /// client treats exactly like an acceptance. At-least-once delivery plus
 /// idempotency keys equals effectively-once application.
+/// A push acknowledgement carries outcomes only — deliberately **not** the
+/// server's cursor.
+///
+/// Returning a cursor here is the obvious-looking design and it is a trap: the
+/// client has not applied the changes that cursor covers, so adopting it makes
+/// the following `pull(since:)` skip them permanently. Cursor advancement is the
+/// exclusive job of `pull`, which hands over the changes and the position that
+/// describes them together. (This was found the hard way — adopting the ack's
+/// cursor broke 183 of the 233 randomised convergence scenarios.)
 public struct PushAck: Sendable, Equatable {
     public let accepted: [MutationID]
     public let duplicates: [MutationID]
     public let rejected: [RejectedMutation]
-    public let cursor: SyncCursor
 
     public init(
         accepted: [MutationID] = [],
         duplicates: [MutationID] = [],
-        rejected: [RejectedMutation] = [],
-        cursor: SyncCursor
+        rejected: [RejectedMutation] = []
     ) {
         self.accepted = accepted
         self.duplicates = duplicates
         self.rejected = rejected
-        self.cursor = cursor
     }
 }
 

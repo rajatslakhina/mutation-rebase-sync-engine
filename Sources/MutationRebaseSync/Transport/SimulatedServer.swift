@@ -45,9 +45,20 @@ public actor SimulatedServer: SyncTransport {
 
     private var state = DocumentState()
     private var changeLog: [(cursor: SyncCursor, change: RemoteChange)] = []
-    /// Every idempotency key the server has ever applied. In production this is
-    /// a bounded, TTL'd table; here it is exact so the tests can assert on it.
-    private var appliedKeys: Set<MutationID> = []
+    /// What the server decided for every idempotency key it has ever seen.
+    ///
+    /// Storing the *outcome*, not just the key, is what makes redelivery
+    /// genuinely idempotent. A table that remembers only "I've seen this" turns
+    /// a rejection into an acceptance the moment an acknowledgement is lost:
+    /// the retry matches the key, gets answered "duplicate", and the client
+    /// records a write the server actually refused. In production this table is
+    /// bounded and TTL'd; here it is exact so tests can assert on it.
+    private var appliedKeys: [MutationID: RecordedOutcome] = [:]
+
+    private enum RecordedOutcome: Sendable, Equatable {
+        case accepted
+        case rejected(QuarantineReason)
+    }
     private var nextCursorValue = 1
     /// Changes at or below this cursor have been compacted away, forcing any
     /// client that far behind into a full resync.
@@ -92,27 +103,33 @@ public actor SimulatedServer: SyncTransport {
         var rejected: [RejectedMutation] = []
 
         for mutation in mutations {
-            if appliedKeys.contains(mutation.id) {
+            if let recorded = appliedKeys[mutation.id] {
                 // The defining behaviour of this design: a redelivery is
-                // answered, not re-applied.
-                duplicates.append(mutation.id)
+                // answered from the recorded outcome, not re-evaluated.
+                switch recorded {
+                case .accepted:
+                    duplicates.append(mutation.id)
+                case let .rejected(reason):
+                    rejected.append(RejectedMutation(id: mutation.id, reason: reason))
+                }
                 continue
             }
             if rng.chance(faults.rejectionRate) {
-                rejected.append(RejectedMutation(id: mutation.id, reason: .rejectedByServer("validation failed")))
-                appliedKeys.insert(mutation.id)
+                let reason = QuarantineReason.rejectedByServer("validation failed")
+                appliedKeys[mutation.id] = .rejected(reason)
+                rejected.append(RejectedMutation(id: mutation.id, reason: reason))
                 continue
             }
             switch Materializer.apply(mutation.kind, to: state) {
             case .applied:
                 record(mutation.kind)
-                appliedKeys.insert(mutation.id)
+                appliedKeys[mutation.id] = .accepted
                 accepted.append(mutation.id)
             case .alreadySatisfied:
-                appliedKeys.insert(mutation.id)
+                appliedKeys[mutation.id] = .accepted
                 accepted.append(mutation.id)
             case let .impossible(reason):
-                appliedKeys.insert(mutation.id)
+                appliedKeys[mutation.id] = .rejected(reason)
                 rejected.append(RejectedMutation(id: mutation.id, reason: reason))
             }
         }
@@ -123,12 +140,7 @@ public actor SimulatedServer: SyncTransport {
             throw SyncError.transportFailed("ack lost after apply")
         }
 
-        return PushAck(
-            accepted: accepted,
-            duplicates: duplicates,
-            rejected: rejected,
-            cursor: currentCursor
-        )
+        return PushAck(accepted: accepted, duplicates: duplicates, rejected: rejected)
     }
 
     public func pull(since cursor: SyncCursor) async throws -> PullResponse {
@@ -146,19 +158,23 @@ public actor SimulatedServer: SyncTransport {
 
     private func record(_ kind: MutationKind) {
         guard case let .applied(next) = Materializer.apply(kind, to: state) else { return }
+
+        // Decide the change first, and only then consume a cursor. Consuming it
+        // earlier would leave a permanent hole in the change log at a cursor
+        // value clients have already advanced past.
+        let change: RemoteChange
+        switch kind {
+        case let .delete(id):
+            change = .delete(id)
+        default:
+            guard let item = next.item(id: kind.targetID) else { return }
+            change = .upsert(item)
+        }
+
         state = next
         let cursor = SyncCursor(nextCursorValue)
         nextCursorValue += 1
         state.advance(to: cursor)
-
-        let change: RemoteChange
-        switch kind {
-        case .delete(let id):
-            change = .delete(id)
-        default:
-            guard let item = state.item(id: kind.targetID) else { return }
-            change = .upsert(item)
-        }
         changeLog.append((cursor: cursor, change: change))
     }
 }
