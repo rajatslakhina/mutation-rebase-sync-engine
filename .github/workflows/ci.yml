@@ -23,9 +23,20 @@ jobs:
 
   macos:
     name: Type-check the SwiftUI layer on macOS
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # The default Xcode on a GitHub macOS image is often older than the
+      # package's `swift-tools-version` — macos-14 ships Xcode 15.4 (Swift
+      # 5.10), which cannot even parse a 6.0 manifest. Select the newest
+      # installed Xcode rather than pinning a version that the image will
+      # eventually drop.
+      - name: Select the newest installed Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+          swift --version
       # This is the job that actually compiles `MutationRebaseSyncUI`: on macOS
       # `canImport(SwiftUI)` is true, so the guarded code is real code here.
       - name: Build
