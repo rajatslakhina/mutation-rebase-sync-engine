@@ -47,7 +47,7 @@ public struct SyncDemoView: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: 10) {
             Picker("Network", selection: $model.network) {
-                ForEach(SyncDemoModel.NetworkQuality.allCases, id: \.self) { quality in
+                ForEach(NetworkQuality.allCases, id: \.self) { quality in
                     Text(quality.rawValue).tag(quality)
                 }
             }

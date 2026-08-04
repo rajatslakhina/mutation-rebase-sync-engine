@@ -17,6 +17,26 @@ public struct ActivityEntry: Identifiable, Sendable, Equatable {
     }
 }
 
+/// How unreliable the simulated network is in the demo.
+///
+/// Deliberately declared at file scope rather than nested inside `SyncDemoModel`:
+/// a type nested in a `@MainActor` type inherits that isolation, which then
+/// collides with `CaseIterable`'s nonisolated `allCases` requirement and with
+/// using it as a `Picker` tag from a nonisolated context.
+public enum NetworkQuality: String, CaseIterable, Sendable {
+    case online = "Online"
+    case flaky = "Flaky"
+    case offline = "Offline"
+
+    var profile: FaultProfile {
+        switch self {
+        case .online: return .reliable
+        case .flaky: return .flaky
+        case .offline: return FaultProfile(pushFailureRate: 1.0, pullFailureRate: 1.0)
+        }
+    }
+}
+
 /// Bridges the actor-isolated engine to SwiftUI.
 ///
 /// Everything user-visible is a snapshot published from the main actor; the
@@ -30,20 +50,6 @@ public struct ActivityEntry: Identifiable, Sendable, Equatable {
 @MainActor
 @Observable
 public final class SyncDemoModel {
-
-    public enum NetworkQuality: String, CaseIterable, Sendable {
-        case online = "Online"
-        case flaky = "Flaky"
-        case offline = "Offline"
-
-        var profile: FaultProfile {
-            switch self {
-            case .online: return .reliable
-            case .flaky: return .flaky
-            case .offline: return FaultProfile(pushFailureRate: 1.0, pullFailureRate: 1.0)
-            }
-        }
-    }
 
     public private(set) var projected: [Item] = []
     public private(set) var canonical: [Item] = []
