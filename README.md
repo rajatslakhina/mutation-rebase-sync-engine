@@ -112,9 +112,10 @@ The UI surfaces this state honestly too: such an entry shows as **SENT, UNCONFIR
 ### Verification status, stated exactly
 
 - `swift build` — **passes**, Swift 6 language mode with strict concurrency enabled package-wide.
-- **All 60 test methods / 139 assertion sites (835 assertion executions at runtime) execute and pass.** With one caveat worth stating plainly: this run's Linux sandbox had a partially-extractable toolchain whose Foundation was missing its ICU module, so `swift-corelibs-xctest` could not link and `swift test` could not run. The **same test source files** were therefore compiled and executed against a minimal XCTest shim (identical assertion semantics), with `@testable import` swapped for a plain `import`. That is real execution of the real assertions — but it is not the literal `swift test` invocation, and the distinction is disclosed rather than glossed.
+- **`swift test` passes on both Linux and macOS in CI** — all 60 test methods / 139 assertion sites (835 assertion executions at runtime). Worth recording how this got confirmed, because the first pass could not: the machine that authored this package had no usable Swift toolchain, and the one assembled by hand there was missing Foundation's ICU module, so `swift-corelibs-xctest` would not link. The suite was therefore first executed against a minimal XCTest shim with identical assertion semantics — real execution of the real assertions, but not the literal `swift test`. CI has since run the genuine article on both platforms and agreed.
 - Running the suite, and then an independent review pass, is what surfaced three genuine defects rather than cosmetic ones: (1) server rejections were stringly-typed, so a server-side "target deleted" arrived as an opaque message instead of the typed reason the client's own rebaser produces — `RejectedMutation.reason` is now a `QuarantineReason`; (2) coalescing keyed off `lifecycle == .queued`, which made the lost-ack data loss described above reachable from the demo UI — hence `wasTransmitted`; (3) the reconciler had no reentrancy guard, so two overlapping `sync()` calls could double-push a batch and one could overwrite the other's server-derived lifecycle — hence `isSyncing`. All three are covered by regression tests.
-- `MutationRebaseSyncUI` is `#if canImport(SwiftUI)`-guarded, so the Linux build compiles it to an empty module — that is **not** a type-check of the SwiftUI code. What it did get: a `swiftc -parse` syntax pass, and a deliberate fix to the one defect class that has bitten this portfolio before (a `@MainActor` view model constructed from a non-isolated property initialiser — `SyncDemoView` is explicitly `@MainActor` for exactly this reason). A real type-check needs Xcode, and this run could not get it: **computer-use approval is not grantable during an unattended scheduled run on this platform**, so the demo app was never opened, built in Xcode, or launched on Simulator. That is the honest ceiling on this run, and the demo repo says the same thing.
+- **`MutationRebaseSyncUI` is genuinely type-checked, by the macOS CI job.** This needs saying precisely, because the Linux job does *not* do it: the layer is `#if canImport(SwiftUI)`-guarded, so on Linux it compiles to an empty module and a green Linux badge would attest to nothing. The macOS job exists for exactly that reason and compiles it for real (Xcode 26.6 / Swift 6.3.3 at time of writing). It earned its place immediately — the first run failed, because the `macos-14` image ships Xcode 15.4 (Swift 5.10) and cannot even parse a `swift-tools-version: 6.0` manifest; the job now selects the newest installed Xcode rather than pinning a version the image will eventually drop.
+- **What is still not verified, and will not be by CI:** the app has never been launched on a Simulator and `Demo.xcodeproj` has never been opened in Xcode. Computer-use approval is not grantable during an unattended scheduled run on this platform, so there are no screenshots either — the demo repo ships without images rather than with mockups, and says so.
 
 ## Using it
 
@@ -159,13 +160,13 @@ swift build
 swift test
 ```
 
-The core is Foundation-free, so both are expected to work on Linux as well as macOS, and CI runs them there — but see *Verification status* below for exactly what this run could and could not confirm locally.
+The core is Foundation-free, so both work on Linux as well as macOS — CI runs them on both, and the macOS job is the one that actually type-checks the SwiftUI layer.
 
 ## Demo app
 
 **[`mutation-rebase-sync-engine-demo-app`](https://github.com/rajatslakhina/mutation-rebase-sync-engine-demo-app)** — a separate `Demo.xcodeproj` that consumes this package through a **remote** `XCRemoteSwiftPackageReference` (branch `main`), exactly the way any external consumer would, rather than by a path on disk. Two views of the same checklist — this device and the server — side by side, with the mutation log that reconciles them. Go offline, edit, let the other device change the same rows, come back online, and watch the rebase happen.
 
-That repo's README states its own verification status, including the fact that a live Simulator run could not be performed in this run.
+That repo's README states its own verification status, including the fact that a live Simulator run could not be performed.
 
 ## Requirements
 
